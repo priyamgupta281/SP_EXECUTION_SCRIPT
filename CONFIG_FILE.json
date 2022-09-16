@@ -1,0 +1,7 @@
+{
+	"EMAIL_RECIPENT": ["abc@gmail.com", "pqr@gmail.com"],
+	"SP_LIST": {
+		"SP_1": ["SP_1_arg1", "SP_1_arg_2"],
+		"SP_2": ["SP_2_arg1", "SP_2_arg_2", "SP_2_arg_3"]
+	}
+}
