@@ -3,5 +3,14 @@
 	"SP_LIST": {
 		"SP_1": ["SP_1_arg1", "SP_1_arg_2"],
 		"SP_2": ["SP_2_arg1", "SP_2_arg_2", "SP_2_arg_3"]
-	}
+	},
+	"DB_USER": ["postgres"],
+	"DB_PWD": ["1234"],
+	"DB_HOST": ["localhost"],
+	"DB_PORT": ["5432"],
+	"DB_NAME": ["postgres"],
+	"DB_DSN": ["user_dsn"],
+	"TASK_BUILD_TABLE": ["public.EXTRACT_BUILD_TASKS"],
+	"FILE_DELIVERY_TABLE": ["public.EXTRACT_FILE_DELIVERY"],
+	"LOCAL_PATH_STORAGE": ["C:/Users/priygupta/SP_Execution/Output/"]
 }
