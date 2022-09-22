@@ -9,14 +9,14 @@ from ftplib import *
 from io import StringIO
 import io
 
-#Log DF to Table imports
+#Log DF to Table inports
 from sqlalchemy import types, create_engine
 
 #Oracle sql to df imports
 import oracledb
 
 
-def mail_error(emails,subject,body):
+def send_email(emails,subject,body):
     alert_cmd ="""
         mail -s "{subject}" {emails} <<< "{body}"
         """.format(**{"subject":subject,"receiver_mails":emails,"full_body":body})
@@ -42,17 +42,17 @@ def oracle_sql_to_df(sql,conn_config):
         print("Error while executing sql", error)
         subject = "Error in DB Query Execution"
         body =  "Error in DB Query Execution \n"+error
-        mail_error(recipent_emails,subject,body)  
+        send_email(recipent_emails,subject,body)  
 
-def df_ftp(df,ftp_config):
+def df_ftp(df,ftp_config,file_name):
     ftp = FTP(ftp_config["location"])
     ftp.login(**ftp_config["credentials"])
     ftp.cwd('/')
     buffer = StringIO.StringIO()
-    df.to_csv(buffer)
+    df.to_csv(buffer,compression='gzip')
     text = buffer.getvalue()
     bio = io.BytesIO(str.encode(text))
-    ftp.storbinary('STOR filename.csv', bio)
+    ftp.storbinary(file_name, bio)
 
 def log_df_to_table(df,conn_config):
     conn_config["user_config"]["dsn"] = cx_Oracle.makedsn(**conn_config["dsn_config"])
@@ -106,7 +106,7 @@ def sp_executor(sp_name, sp_arguments,conn):
     except cx_Oracle.Error as error:
         subject = "Error in Executing SP"
         full_body = "Error in Data Pipeline \n" + error
-        mail_error(recipent_emails,subject,full_body)
+        send_email(recipent_emails,subject,full_body)
  
 
 if __name__ == "__main__":
@@ -155,17 +155,19 @@ if __name__ == "__main__":
         path_storge = config_data['LOCAL_PATH_STORAGE']
         path_storge = "".join(path_storge)
         path_storge = str(path_storge)
+        file_copy_name = []
         for inder,row in df_downloal_file.iterrows():
             data_to_zip_sql = "select * from " +row[6] + " " +row[9]
             df = oracle_sql_to_df( data_to_zip_sql,conn)
             filter_val = str(row[1])
             path_df = df_file_delivery[df_file_delivery['extract_id'] == filter_val]
-            path = path_df['output_file_name_template']
-            path = path_storge+path
-            df.to_pickle(path)
-            print(path)
-            df_ftp(df,ftp_config)
-
+            file_name = path_df['output_file_name_template']
+            df_ftp(df,ftp_config,file_name)
+            file_copy_name.append(file_name)
+        subject = "SP Execution Process Completed"
+        body =  "Below files are placed in the FTP Location \n"+file_copy_name
+        send_email(recipent_emails,subject,body)    
+        
             
         #query the db with updated table download where downlaod task.gz 
         
@@ -191,7 +193,7 @@ if __name__ == "__main__":
     except Exception as e:
         subject = "Error in SP Execution Script"
         full_body = "Error in Data Pipeline \n"+ e
-        mail_error(recipent_emails,subject,full_body)
+        send_email(recipent_emails,subject,full_body)
 
     
             
