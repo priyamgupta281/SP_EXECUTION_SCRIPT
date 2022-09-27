@@ -4,6 +4,7 @@ import cx_Oracle
 import config as cfg
 
 
+
 # FTP Imports
 from ftplib import *
 from io import StringIO
@@ -15,14 +16,6 @@ from sqlalchemy import types, create_engine
 #Oracle sql to df imports
 import oracledb
 
-
-def send_email(emails,subject,body):
-    alert_cmd ="""
-        mail -s "{subject}" {emails} <<< "{body}"
-        """.format(**{"subject":subject,"receiver_mails":emails,"full_body":body})
-    print("alert_cmd:"+str(alert_cmd))
-    #result=os.system(alert_cmd)
-    log_df_to_table(df,conn_config)
 
 def oracle_getconnection(conn_config):
     #tnsnames.ora        File  to fetch service name required for dsn creation
@@ -42,7 +35,8 @@ def oracle_sql_to_df(sql,conn_config):
         print("Error while executing sql", error)
         subject = "Error in DB Query Execution"
         body =  "Error in DB Query Execution \n"+error
-        send_email(recipent_emails,subject,body)  
+        status = 'Failed'
+        send_email(status,recipent_emails,subject,body)  
 
 def df_ftp(df,ftp_config,file_name):
     ftp = FTP(ftp_config["location"])
@@ -54,13 +48,14 @@ def df_ftp(df,ftp_config,file_name):
     bio = io.BytesIO(str.encode(text))
     ftp.storbinary(file_name, bio)
 
-def log_df_to_table(df,conn_config):
-    conn_config["user_config"]["dsn"] = cx_Oracle.makedsn(**conn_config["dsn_config"])
-    engine = create_engine('oracle+cx_oracle://{user}:{password}@{dsn}'.format(**conn_config["user_config"]))
-    dtyp = {c:types.VARCHAR(df[c].str.len().max())
-        for c in df.columns[df.dtypes == 'object'].tolist()}
 
-    df.to_sql('table_name', con=engine,if_exists='append',index=False,dtype=dtyp,chunksize=2000,method='multi')
+#def log_df_to_table(df,conn_config):
+    #conn_config["user_config"]["dsn"] = cx_Oracle.makedsn(**conn_config["dsn_config"])
+    #engine = create_engine('oracle+cx_oracle://{user}:{password}@{dsn}'.format(**conn_config["user_config"]))
+    #dtyp = {c:types.VARCHAR(df[c].str.len().max())
+        #for c in df.columns[df.dtypes == 'object'].tolist()}
+
+    #df.to_sql('table_name', con=engine,if_exists='append',index=False,dtype=dtyp,chunksize=2000,method='multi')
     
 
 #The Function checks if the correct input to the argument is passed during code execution
@@ -86,9 +81,32 @@ def readConfig(config_file_name, exit_code):
     else:
         print("\nconfig file " + config_file_name + " does not exist.")
         if exit_code == 1:
-            sys.exit(1)       
-
-
+            sys.exit(1)  
+            
+#This function is used to log entry in the DB table 
+def log_update_insert(status,subject,body):
+    try:
+        with conn.cursor() as cursor:
+            # create a new variable to hold the value of the
+            # OUT parameter
+            order_count = cursor.var(int)
+            #Execute Write script
+            sql = ('insert into '+log_table+'(execution_timestamp, status, subject, body) '
+                    'values(:execution_timestamp,:status,:subject,:body)')
+            cursor.execute(sql, [ct, status, subject, body])
+            return order_count.getvalue()
+    except cx_Oracle.Error as error:
+        print(error)
+        
+def send_email(status,emails,subject,body):
+    alert_cmd ="""
+        mail -s "{subject}" {emails} <<< "{body}"
+        """.format(**{"subject":subject,"receiver_mails":emails,"full_body":body})
+    print("alert_cmd:"+str(alert_cmd))
+    log_table = log_update_insert(status,subject,body)
+    result=os.system(alert_cmd)
+    
+    
 def sp_executor(sp_name, sp_arguments,conn):
  
     #execute the stored procedure for the defined arguments 
@@ -106,7 +124,8 @@ def sp_executor(sp_name, sp_arguments,conn):
     except cx_Oracle.Error as error:
         subject = "Error in Executing SP"
         full_body = "Error in Data Pipeline \n" + error
-        send_email(recipent_emails,subject,full_body)
+        status = 'Failed'
+        send_email(status,recipent_emails,subject,full_body)
  
 
 if __name__ == "__main__":
@@ -123,10 +142,20 @@ if __name__ == "__main__":
         #Fetch The DB Details 
         conn_config = config_data['conn_config']
         conn = oracle_getconnection(conn_config)
+        #log table details 
+        global log_table
+        log_table = config_data['LOG_TABLE']
+        log_table = "".join(log_table)
+        log_table = str(log_table)
+        # Get Current Timestamp for data load in log table 
+        global ct
+        ct = datetime.datetime.now()
         #FTP Connection config
         ftp_config = config_data["ftp_config"]
         # Fetch the SP Details table name from config 
-        task_build_table = str(config_data['TASK_BUILD_TABLE'])
+        task_build_table = config_data['TASK_BUILD_TABLE']
+        task_build_table = "".join(task_build_table)
+        task_build_table = str(task_build_table)
         task_build_sql = "select * from " +task_build_table
         df_task_builder = oracle_sql_to_df( task_build_sql,conn)
         df_task_builder = df_task_builder.sort_values(by = 'seq_nbr',ascending = True)
@@ -166,7 +195,8 @@ if __name__ == "__main__":
             file_copy_name.append(file_name)
         subject = "SP Execution Process Completed"
         body =  "Below files are placed in the FTP Location \n"+file_copy_name
-        send_email(recipent_emails,subject,body)    
+        status = 'Completed'
+        send_email(status,recipent_emails,subject,body)    
         
             
         #query the db with updated table download where downlaod task.gz 
