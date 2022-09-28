@@ -43,7 +43,7 @@ def df_ftp(df,ftp_config,file_name):
     ftp.login(**ftp_config["credentials"])
     ftp.cwd('/')
     buffer = StringIO.StringIO()
-    df.to_csv(buffer,compression='gzip')
+    df.to_csv(buffer,compression='gzip',,index = False)
     text = buffer.getvalue()
     bio = io.BytesIO(str.encode(text))
     ftp.storbinary(file_name, bio)
@@ -84,16 +84,16 @@ def readConfig(config_file_name, exit_code):
             sys.exit(1)  
             
 #This function is used to log entry in the DB table 
-def log_update_insert(status,subject,body):
+def log_update_insert(status,subject,log_details):
     try:
         with conn.cursor() as cursor:
             # create a new variable to hold the value of the
             # OUT parameter
             order_count = cursor.var(int)
             #Execute Write script
-            sql = ('insert into '+log_table+'(execution_timestamp, status, subject, body) '
-                    'values(:execution_timestamp,:status,:subject,:body)')
-            cursor.execute(sql, [ct, status, subject, body])
+            sql = ('insert into '+log_table+'(execution_timestamp, status, subject, log_details) '
+                    'values(:execution_timestamp,:status,:subject,:log_details)')
+            cursor.execute(sql, [ct, status, subject, log_details])
             return order_count.getvalue()
     except cx_Oracle.Error as error:
         print(error)
@@ -156,24 +156,30 @@ if __name__ == "__main__":
         task_build_table = config_data['TASK_BUILD_TABLE']
         task_build_table = "".join(task_build_table)
         task_build_table = str(task_build_table)
+        #Generate Sql for execution on DB
         task_build_sql = "select * from " +task_build_table
+        #Execute sql to get the sp details from task build table
         df_task_builder = oracle_sql_to_df( task_build_sql,conn)
+        #sort the values with seq number
         df_task_builder = df_task_builder.sort_values(by = 'seq_nbr',ascending = True)
+        #filter the values for is active flag
         df_task_builder = df_task_builder[df_task_builder['is_active']== 'Y']
-        
+        #Execute stored procedure in a loop 
         sp_name_completed = []
         sp_copleted_flag  = [] 
-        
         for index,row in df_task_builder.items():
             sp_executor(row['executable_cmd'],row['arg_details'],conn)
             sp_name_completed.append(row['task_name'])
             sp_copleted_flag.append('Y')
         
+        #Identify all the SP which is executed
         df_sp_completed_status = pd.DataFrame(list(zip(sp_name_completed,sp_copleted_flag)),
                                              columns = ['task_name','completed_flag']) 
+      
         df_downloal_file = pd.merge(left=df_task_builder,right=df_sp_completed_status, how='left', 
                                     left_on='task_name',right_on='task_name')
         df_downloal_file = df_downloal_file[df_downloal_file['completed_flag'] == 'Y']
+        #Fetch data from file_delivery table 
         file_delivery_table = config_data['FILE_DELIVERY_TABLE']
         file_delivery_table = "".join(file_delivery_table)
         file_delivery_table = str(file_delivery_table)
@@ -182,40 +188,44 @@ if __name__ == "__main__":
         df_file_delivery = oracle_sql_to_df( file_delivery_sql,conn)
         
         path_storge = config_data['LOCAL_PATH_STORAGE']
+        header = config_data['HEADER_TEXT']
+        footer = config_data['FOOTER_TEXT']
         path_storge = "".join(path_storge)
         path_storge = str(path_storge)
         file_copy_name = []
+        #iterate and store the values in FTP location
         for inder,row in df_downloal_file.iterrows():
             data_to_zip_sql = "select * from " +row[6] + " " +row[9]
             df = oracle_sql_to_df( data_to_zip_sql,conn)
+            lis_columns = list(df.columns.values)
+            len_columns = len(lis_columns)
+            obj_head = {}
+            for i in range(len_columns):
+                obj_head['h'+str(i+1)] = [header]   
+            head_row = pd.DataFrame(obj_head, index =[0] )
+            head_row.columns = lis_columns
+            df = pd.concat([head_row, df[:]]).reset_index(drop = True)
+
+            obj_f = {}
+            for i in range(len_columns):
+                obj_f['f'+str(i+1)] = [footer]
+                
+            end_row = pd.DataFrame(obj_f, index =[0] )
+            end_row.columns = lis_columns
+            df = df.append(end_row, ignore_index = True)
             filter_val = str(row[1])
             path_df = df_file_delivery[df_file_delivery['extract_id'] == filter_val]
             file_name = path_df['output_file_name_template']
             df_ftp(df,ftp_config,file_name)
             file_copy_name.append(file_name)
+        
+        #Send the completion email 
         subject = "SP Execution Process Completed"
         body =  "Below files are placed in the FTP Location \n"+file_copy_name
         status = 'Completed'
         send_email(status,recipent_emails,subject,body)    
         
-            
-        #query the db with updated table download where downlaod task.gz 
-        
-        #download FTP server pe push
-        # success email - database entry log in log table  
-        # email notification     
-        #DB creds azure valut pull db creds    
-        
-        #Sucess Email Code 
-        #subject = "SP Execution Script Executed Sucessfully"
-        #full_body = 'SP Execution sucessfully completed'
-        #receiver_mails = recipent_emails
-        #alert_cmd ="""
-        #mail -s "{subject}" {receiver_mails} <<< "Error in Data Pipeline \n {full_body}"
-        #""".format(**{"subject":subject,"receiver_mails":receiver_mails,"full_body":full_body})
-        #print("alert_cmd:"+str(alert_cmd))
-        #result=os.system(alert_cmd)   
-        # 
+         
         if conn:
             conn.close() 
     
