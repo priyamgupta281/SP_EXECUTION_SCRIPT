@@ -2,8 +2,8 @@ import pandas as pd
 import openpyxl,datetime,os,sys,json
 import cx_Oracle
 import config as cfg
-
-
+import multiprocessing
+import time
 
 # FTP Imports
 from ftplib import *
@@ -26,24 +26,17 @@ def oracle_getconnection(conn_config):
 
 # Get output of a SQL Query in the form of DataFrame
 def oracle_sql_to_df(sql,conn_config):
-    try:
-        conn_config["user_config"]["dsn"] = "{host}:{port}/{service}".format(**conn_config["dsn_config"])
-        with oracledb.connect(**conn_config["user_config"]) as conn:
-            df = pd.read_sql(sql=sql, con=conn)
-            return df  
-    except Exception as error:
-        print("Error while executing sql", error)
-        subject = "Error in DB Query Execution"
-        body =  "Error in DB Query Execution \n"+error
-        status = 'Failed'
-        send_email(status,recipent_emails,subject,body)  
+    conn_config["user_config"]["dsn"] = "{host}:{port}/{service}".format(**conn_config["dsn_config"])
+    with oracledb.connect(**conn_config["user_config"]) as conn:
+        df = pd.read_sql(sql=sql, con=conn)
+        return df  
 
 def df_ftp(df,ftp_config,file_name):
     ftp = FTP(ftp_config["location"])
     ftp.login(**ftp_config["credentials"])
     ftp.cwd('/')
     buffer = StringIO.StringIO()
-    df.to_csv(buffer,compression='gzip',,index = False)
+    df.to_csv(buffer,compression='gzip',index = False)
     text = buffer.getvalue()
     bio = io.BytesIO(str.encode(text))
     ftp.storbinary(file_name, bio)
@@ -84,48 +77,118 @@ def readConfig(config_file_name, exit_code):
             sys.exit(1)  
             
 #This function is used to log entry in the DB table 
-def log_update_insert(status,subject,log_details):
-    try:
-        with conn.cursor() as cursor:
-            # create a new variable to hold the value of the
-            # OUT parameter
-            order_count = cursor.var(int)
-            #Execute Write script
-            sql = ('insert into '+log_table+'(execution_timestamp, status, subject, log_details) '
-                    'values(:execution_timestamp,:status,:subject,:log_details)')
-            cursor.execute(sql, [ct, status, subject, log_details])
-            return order_count.getvalue()
-    except cx_Oracle.Error as error:
-        print(error)
+def log_update_insert(log_info,conn_config):
+    conn = oracle_getconnection(conn_config)
+    with conn.cursor() as cursor:
+        # create a new variable to hold the value of the
+        # OUT parameter
+        order_count = cursor.var(int)
+        global config_data
+        #Execute Write script
+        sql = ('insert into '+config_data['LOG_TABLE']+'(TASK_ID,EXTRACT_ID,execution_start_timestamp,execution_end_timestamp,execution_duration,status ,sp_name,details) '
+                'values(:TASK_ID,:EXTRACT_ID,:execution_start_timestamp,:execution_end_timestamp,:execution_duration,:status ,:sp_name,:details)')
+        cursor.execute(sql, log_info)
+        return order_count.getvalue()
+
         
-def send_email(status,emails,subject,body):
+def send_email(emails,subject,body):
     alert_cmd ="""
         mail -s "{subject}" {emails} <<< "{body}"
         """.format(**{"subject":subject,"receiver_mails":emails,"full_body":body})
     print("alert_cmd:"+str(alert_cmd))
-    log_table = log_update_insert(status,subject,body)
     result=os.system(alert_cmd)
     
     
-def sp_executor(sp_name, sp_arguments,conn):
+def sp_executor(data):
  
     #execute the stored procedure for the defined arguments 
     
+    strt = time.time() 
+    df_task_builder = data[0]
     try:
         # create a connection to the Oracle Database
+        conn_config = config_data['conn_config']
+
+        file_delivery_table = config_data['FILE_DELIVERY_TABLE']
+        file_delivery_sql = "select * from " +file_delivery_table +" where extract_id in ("+str(row["EXTRACT_ID"])+");"
+        delivery_df = oracle_sql_to_df( file_delivery_sql,conn_config)
+        
+        sp_arguments = df_task_builder["arg_details"]
         sp_arguments = sp_arguments.split(',')
-        with conn.cursor() as cursor:
-            # create a new variable to hold the value of the
-            # OUT parameter
-            order_count = cursor.var(int)
-            # call the stored procedure
-            cursor.callproc(sp_name, sp_arguments)
-            return order_count.getvalue()
-    except cx_Oracle.Error as error:
-        subject = "Error in Executing SP"
-        full_body = "Error in Data Pipeline \n" + error
-        status = 'Failed'
-        send_email(status,recipent_emails,subject,full_body)
+
+        sp_name = df_task_builder["executable_cmd"]
+        
+        header = config_data['HEADER_TEXT']
+        footer = config_data['FOOTER_TEXT']
+
+        file_copy_name = []
+        row = df_task_builder
+
+        conn = oracle_getconnection(conn_config)
+        cursor = conn.cursor()
+        cursor.callproc(sp_name, sp_arguments)
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        data_to_zip_sql = "select * from " +row["TARGET_TABLE"] + " " +row["GLOBAL_FILTER"]
+        df = oracle_sql_to_df( data_to_zip_sql,conn_config)
+        lis_columns = list(df.columns.values)
+        len_columns = len(lis_columns)
+        obj_head = {}
+        for i in range(len_columns):
+            obj_head['h'+str(i+1)] = [header]   
+        head_row = pd.DataFrame(obj_head, index =[0] )
+        head_row.columns = lis_columns
+        df = pd.concat([head_row, df[:]]).reset_index(drop = True)
+
+        obj_f = {}
+        for i in range(len_columns):
+            obj_f['f'+str(i+1)] = [footer]
+            
+        end_row = pd.DataFrame(obj_f, index =[0] )
+        end_row.columns = lis_columns
+        df = df.append(end_row, ignore_index = True)
+        
+        file_name = delivery_df['OUTPUT_FILE_NAME_TEMPLATE']
+        df_ftp(df,ftp_config,file_name)
+        file_copy_name.append(file_name)
+
+        ent = time.time()
+        exec_time = ent-strt
+        status = "PASS"
+        subject = "Execution complete for "+df_task_builder["executable_cmd"]
+        full_body = "Execution complete in "+str(exec_time) + " seconds "
+        log_info = []
+        log_info.append(df_task_builder["TASK_ID"])
+        log_info.append(df_task_builder["EXTRACT_ID"])
+        log_info.append(strt)
+        log_info.append(ent)
+        log_info.append(exec_time)
+        log_info.append(status)
+        log_info.append(df_task_builder["executable_cmd"])
+        log_info.append(subject)
+        log_update_insert(log_info,config_data['conn_config'])
+        send_email(delivery_df["NOTIFICATION_CONTACT"],subject,full_body)
+    except Exception as e:
+        subject = "Error in Executing SP "+df_task_builder["executable_cmd"]
+        full_body = "Error in Data Pipeline \n" + e
+        status = 'FAILED'
+        ent = time.time()
+        exec_time = ent-strt
+
+        log_info = []
+        log_info.append(df_task_builder["TASK_ID"])
+        log_info.append(df_task_builder["EXTRACT_ID"])
+        log_info.append(strt)
+        log_info.append(ent)
+        log_info.append(exec_time)
+        log_info.append(status)
+        log_info.append(df_task_builder["executable_cmd"])
+        log_info.append(e)
+        log_update_insert(log_info,config_data['conn_config'])
+        config_data["EXTRACT_FILE_DELIVERY"]
+        send_email(delivery_df["NOTIFICATION_CONTACT"],subject,full_body)
  
 
 if __name__ == "__main__":
@@ -135,18 +198,20 @@ if __name__ == "__main__":
         checkInput(sys.argv[0], 1, 0, len(sys.argv) - 1)
         #Read and Store the Config file in the dictionary config_data
         config_file_name = sys.argv[1]
+        global config_data
         config_data = readConfig(config_file_name, 1)
-        #store the values of all the reciepents from the config in the variable
-        global recipent_emails
-        recipent_emails = ','.join((str(n) for n in config_data['EMAIL_RECIPENT']))
-        #Fetch The DB Details 
+
+        #Fetch The DB connection Details 
         conn_config = config_data['conn_config']
         conn = oracle_getconnection(conn_config)
+        
         #log table details 
         global log_table
         log_table = config_data['LOG_TABLE']
-        log_table = "".join(log_table)
-        log_table = str(log_table)
+        
+        global recipent_emails
+        recipent_emails = ','.join((str(n) for n in config_data['EMAIL_RECIPENT']))
+        
         # Get Current Timestamp for data load in log table 
         global ct
         ct = datetime.datetime.now()
@@ -154,8 +219,7 @@ if __name__ == "__main__":
         ftp_config = config_data["ftp_config"]
         # Fetch the SP Details table name from config 
         task_build_table = config_data['TASK_BUILD_TABLE']
-        task_build_table = "".join(task_build_table)
-        task_build_table = str(task_build_table)
+
         #Generate Sql for execution on DB
         task_build_sql = "select * from " +task_build_table
         #Execute sql to get the sp details from task build table
@@ -165,75 +229,26 @@ if __name__ == "__main__":
         #filter the values for is active flag
         df_task_builder = df_task_builder[df_task_builder['is_active']== 'Y']
         #Execute stored procedure in a loop 
-        sp_name_completed = []
-        sp_copleted_flag  = [] 
-        for index,row in df_task_builder.items():
-            sp_executor(row['executable_cmd'],row['arg_details'],conn)
-            sp_name_completed.append(row['task_name'])
-            sp_copleted_flag.append('Y')
-        
-        #Identify all the SP which is executed
-        df_sp_completed_status = pd.DataFrame(list(zip(sp_name_completed,sp_copleted_flag)),
-                                             columns = ['task_name','completed_flag']) 
-      
-        df_downloal_file = pd.merge(left=df_task_builder,right=df_sp_completed_status, how='left', 
-                                    left_on='task_name',right_on='task_name')
-        df_downloal_file = df_downloal_file[df_downloal_file['completed_flag'] == 'Y']
-        #Fetch data from file_delivery table 
-        file_delivery_table = config_data['FILE_DELIVERY_TABLE']
-        file_delivery_table = "".join(file_delivery_table)
-        file_delivery_table = str(file_delivery_table)
-        
-        file_delivery_sql = "select * from " +file_delivery_table
-        df_file_delivery = oracle_sql_to_df( file_delivery_sql,conn)
-        
-        path_storge = config_data['LOCAL_PATH_STORAGE']
-        header = config_data['HEADER_TEXT']
-        footer = config_data['FOOTER_TEXT']
-        path_storge = "".join(path_storge)
-        path_storge = str(path_storge)
-        file_copy_name = []
-        #iterate and store the values in FTP location
-        for inder,row in df_downloal_file.iterrows():
-            data_to_zip_sql = "select * from " +row[6] + " " +row[9]
-            df = oracle_sql_to_df( data_to_zip_sql,conn)
-            lis_columns = list(df.columns.values)
-            len_columns = len(lis_columns)
-            obj_head = {}
-            for i in range(len_columns):
-                obj_head['h'+str(i+1)] = [header]   
-            head_row = pd.DataFrame(obj_head, index =[0] )
-            head_row.columns = lis_columns
-            df = pd.concat([head_row, df[:]]).reset_index(drop = True)
-
-            obj_f = {}
-            for i in range(len_columns):
-                obj_f['f'+str(i+1)] = [footer]
-                
-            end_row = pd.DataFrame(obj_f, index =[0] )
-            end_row.columns = lis_columns
-            df = df.append(end_row, ignore_index = True)
-            filter_val = str(row[1])
-            path_df = df_file_delivery[df_file_delivery['extract_id'] == filter_val]
-            file_name = path_df['output_file_name_template']
-            df_ftp(df,ftp_config,file_name)
-            file_copy_name.append(file_name)
-        
-        #Send the completion email 
-        subject = "SP Execution Process Completed"
-        body =  "Below files are placed in the FTP Location \n"+file_copy_name
-        status = 'Completed'
-        send_email(status,recipent_emails,subject,body)    
-        
+        strt = time.time() 
          
+        propool = multiprocessing.Pool(processes = config_data["cores"])
+        calco = propool.starmap(sp_executor, zip(df_task_builder.to_dict('records')))
+        propool.terminate()
+        ent = time.time()
+        print(f"Multiprocessing Time: {ent-strt}") 
+
+        path_storge = config_data['LOCAL_PATH_STORAGE']
+        
+
         if conn:
             conn.close() 
     
     
     except Exception as e:
-        subject = "Error in SP Execution Script"
+        subject = "Error in SP Execution Data Pipeline"
         full_body = "Error in Data Pipeline \n"+ e
         send_email(recipent_emails,subject,full_body)
+        print(e)
 
     
             

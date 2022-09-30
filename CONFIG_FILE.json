@@ -1,4 +1,5 @@
 {
+    "cores":4,
 	"conn_config" : {
 		"dsn_config":{
 			"host" : "localhost",
@@ -18,11 +19,12 @@
 			"password":"ftp_password"
 		}
 	},
-	"TASK_BUILD_TABLE": ["public.EXTRACT_BUILD_TASKS"],
-	"FILE_DELIVERY_TABLE": ["public.EXTRACT_FILE_DELIVERY"],
-	"LOG_TABLE": ["public.EXTRACT_SP_EXECUTION_LOG"],
+	"TASK_BUILD_TABLE": "public.EXTRACT_BUILD_TASKS",
+	"FILE_DELIVERY_TABLE": "public.EXTRACT_FILE_DELIVERY",
+	"LOG_TABLE": "public.EXTRACT_SP_EXECUTION_LOG",
 	"HEADER_TEXT": "head",
-	"FOOTER_TEXT": "footer"
+	"FOOTER_TEXT": "footer",
+	"EMAIL_RECIPENT":["email1","email2"]
 }
 
 
