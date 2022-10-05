@@ -1,3 +1,4 @@
+from logging import raiseExceptions
 import pandas as pd
 import openpyxl,datetime,os,sys,json
 import cx_Oracle
@@ -85,8 +86,8 @@ def log_update_insert(log_info,conn_config):
         order_count = cursor.var(int)
         global config_data
         #Execute Write script
-        sql = ('insert into '+config_data['LOG_TABLE']+'(TASK_ID,EXTRACT_ID,execution_start_timestamp,execution_end_timestamp,execution_duration,status ,sp_name,details) '
-                'values(:TASK_ID,:EXTRACT_ID,:execution_start_timestamp,:execution_end_timestamp,:execution_duration,:status ,:sp_name,:details)')
+        sql = ('insert into '+config_data['LOG_TABLE']+'(TASK_ID,EXTRACT_ID,count,execution_start_timestamp,execution_end_timestamp,execution_duration,status ,sp_name,details) '
+                'values(:TASK_ID,:EXTRACT_ID,:count,:execution_start_timestamp,:execution_end_timestamp,:execution_duration,:status ,:sp_name,:details)')
         cursor.execute(sql, log_info)
         return order_count.getvalue()
 
@@ -105,6 +106,7 @@ def sp_executor(data):
     
     strt = time.time() 
     df_task_builder = data[0]
+    row_count = ""
     try:
         # create a connection to the Oracle Database
         conn_config = config_data['conn_config']
@@ -127,12 +129,22 @@ def sp_executor(data):
         conn = oracle_getconnection(conn_config)
         cursor = conn.cursor()
         cursor.callproc(sp_name, sp_arguments)
+        result = cursor.fetchone()[0].lower()
+        error_list = config_data['error_keywords']
+        for er in error_list:
+            if result.find(er)!= -1:
+                print("Error in executing the Procedure , Error Message: "+result)
+                e = "Error in executing the Procedure DAILY_CLAWBACK_PROC , Error Message: "+result
+                raise Exception(e)
+
+        print ("Procedure DAILY_CLAWBACK_PROC Exeuction Successfully Completed")
         conn.commit()
         cursor.close()
         conn.close()
 
         data_to_zip_sql = "select * from " +row["TARGET_TABLE"] + " " +row["GLOBAL_FILTER"]
         df = oracle_sql_to_df( data_to_zip_sql,conn_config)
+        row_count = len(df)
         lis_columns = list(df.columns.values)
         len_columns = len(lis_columns)
         obj_head = {}
@@ -162,6 +174,7 @@ def sp_executor(data):
         log_info = []
         log_info.append(df_task_builder["TASK_ID"])
         log_info.append(df_task_builder["EXTRACT_ID"])
+        log_info.append(row_count)
         log_info.append(strt)
         log_info.append(ent)
         log_info.append(exec_time)
@@ -180,6 +193,7 @@ def sp_executor(data):
         log_info = []
         log_info.append(df_task_builder["TASK_ID"])
         log_info.append(df_task_builder["EXTRACT_ID"])
+        log_info.append(row_count)
         log_info.append(strt)
         log_info.append(ent)
         log_info.append(exec_time)
@@ -189,7 +203,7 @@ def sp_executor(data):
         log_update_insert(log_info,config_data['conn_config'])
         config_data["EXTRACT_FILE_DELIVERY"]
         send_email(delivery_df["NOTIFICATION_CONTACT"],subject,full_body)
- 
+
 
 if __name__ == "__main__":
     try:
@@ -200,15 +214,14 @@ if __name__ == "__main__":
         config_file_name = sys.argv[1]
         global config_data
         config_data = readConfig(config_file_name, 1)
+        
+        output_dir=config_data["output_dir"]+"\Log_" + datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')+ "\\"
+        os.mkdir(output_dir)
+        
 
         #Fetch The DB connection Details 
         conn_config = config_data['conn_config']
         conn = oracle_getconnection(conn_config)
-        
-        #log table details 
-        global log_table
-        log_table = config_data['LOG_TABLE']
-        
         global recipent_emails
         recipent_emails = ','.join((str(n) for n in config_data['EMAIL_RECIPENT']))
         
@@ -237,9 +250,6 @@ if __name__ == "__main__":
         ent = time.time()
         print(f"Multiprocessing Time: {ent-strt}") 
 
-        path_storge = config_data['LOCAL_PATH_STORAGE']
-        
-
         if conn:
             conn.close() 
     
@@ -247,6 +257,8 @@ if __name__ == "__main__":
     except Exception as e:
         subject = "Error in SP Execution Data Pipeline"
         full_body = "Error in Data Pipeline \n"+ e
+        with open(output_dir+"log.txt", 'a+') as f:     
+            f.write('%s\n' %e)
         send_email(recipent_emails,subject,full_body)
         print(e)
 

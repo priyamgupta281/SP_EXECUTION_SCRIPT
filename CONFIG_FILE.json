@@ -24,7 +24,9 @@
 	"LOG_TABLE": "public.EXTRACT_SP_EXECUTION_LOG",
 	"HEADER_TEXT": "head",
 	"FOOTER_TEXT": "footer",
-	"EMAIL_RECIPENT":["email1","email2"]
+	"EMAIL_RECIPENT":["email1","email2"],
+	"error_keywords": ["error","failed"],
+	"output_dir":"/home/bin/logs"
 }
 
 
