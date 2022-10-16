@@ -10,6 +10,9 @@ import time
 from ftplib import *
 from io import StringIO
 import io
+import string
+import gnupg
+import random
 
 #Log DF to Table inports
 from sqlalchemy import types, create_engine
@@ -36,11 +39,27 @@ def df_ftp(df,ftp_config,file_name):
     ftp = FTP(ftp_config["location"])
     ftp.login(**ftp_config["credentials"])
     ftp.cwd('/')
+    path = ftp_config['csv_location']
     buffer = StringIO.StringIO()
+    filename = ''.join(random.choices(string.ascii_lowercase, k=6)) + ".csv.gzip"
+    df.to_csv(path+filename,compression='gzip',index = False)
     df.to_csv(buffer,compression='gzip',index = False)
     text = buffer.getvalue()
+    gpg = gnupg.GPG(gnupghome=ftp_config["pgp_config"]["gnupghome"])
     bio = io.BytesIO(str.encode(text))
+    gpg.encoding = 'utf-8'
+    stream = open(path+filename, 'rb')
+    fp = gpg.list_keys(True).fingerprints[0]
+    status = gpg.encrypt_file(stream, recipients=ftp_config["pgp_config"]["recipients"],sign=fp,passphrase =ftp_config["pgp_config"]["passphrase"])
+    #alice's passphrase
+    # FTP encrypted file
+    fp = open(path+filename+'.gpg','rb') # file to send
+    ftp.storbinary(filename+'.gpg', fp) # Send the file
     ftp.storbinary(file_name, bio)
+    fp.close() # Close file and FTP
+    ftp.quit()
+    # Remove encrypted file
+    os.system('rm -rf '+path+filename+'.gpg')
 
 
 #def log_df_to_table(df,conn_config):
@@ -86,8 +105,8 @@ def log_update_insert(log_info,conn_config):
         order_count = cursor.var(int)
         global config_data
         #Execute Write script
-        sql = ('insert into '+config_data['LOG_TABLE']+'(TASK_ID,EXTRACT_ID,count,execution_start_timestamp,execution_end_timestamp,execution_duration,status ,sp_name,details) '
-                'values(:TASK_ID,:EXTRACT_ID,:count,:execution_start_timestamp,:execution_end_timestamp,:execution_duration,:status ,:sp_name,:details)')
+        sql = ('insert into '+config_data['LOG_TABLE']+'(TASK_ID,EXTRACT_ID,execution_start_timestamp,execution_end_timestamp,execution_duration,status ,sp_name,details) '
+                'values(:TASK_ID,:EXTRACT_ID,:execution_start_timestamp,:execution_end_timestamp,:execution_duration,:status ,:sp_name,:details)')
         cursor.execute(sql, log_info)
         return order_count.getvalue()
 
@@ -106,7 +125,6 @@ def sp_executor(data):
     
     strt = time.time() 
     df_task_builder = data[0]
-    row_count = ""
     try:
         # create a connection to the Oracle Database
         conn_config = config_data['conn_config']
@@ -120,47 +138,42 @@ def sp_executor(data):
 
         sp_name = df_task_builder["executable_cmd"]
         
-        header = config_data['HEADER_TEXT']
-        footer = config_data['FOOTER_TEXT']
-
+        
         file_copy_name = []
         row = df_task_builder
 
         conn = oracle_getconnection(conn_config)
         cursor = conn.cursor()
         cursor.callproc(sp_name, sp_arguments)
-        result = cursor.fetchone()[0].lower()
-        error_list = config_data['error_keywords']
-        for er in error_list:
-            if result.find(er)!= -1:
-                print("Error in executing the Procedure , Error Message: "+result)
-                e = "Error in executing the Procedure DAILY_CLAWBACK_PROC , Error Message: "+result
-                raise Exception(e)
-
-        print ("Procedure DAILY_CLAWBACK_PROC Exeuction Successfully Completed")
         conn.commit()
         cursor.close()
         conn.close()
 
         data_to_zip_sql = "select * from " +row["TARGET_TABLE"] + " " +row["GLOBAL_FILTER"]
         df = oracle_sql_to_df( data_to_zip_sql,conn_config)
-        row_count = len(df)
-        lis_columns = list(df.columns.values)
-        len_columns = len(lis_columns)
-        obj_head = {}
-        for i in range(len_columns):
-            obj_head['h'+str(i+1)] = [header]   
-        head_row = pd.DataFrame(obj_head, index =[0] )
-        head_row.columns = lis_columns
-        df = pd.concat([head_row, df[:]]).reset_index(drop = True)
+        
+        header_sql = = "select * from " config_data['HEADER_FOOTER_TABLE'] 
+        df_header_fotter = oracle_sql_to_df(header_sql,conn)
+        
+        ex_id = str(row["EXTRACT_ID"])
+        df_header_footer = df_header_footer[df_header_footer['EXTRACT_ID'] == ex_id]
+        df_header_footer = df_header_footer.sort_values(by = 'SEQ_NBR',ascending = True)
 
-        obj_f = {}
-        for i in range(len_columns):
-            obj_f['f'+str(i+1)] = [footer]
-            
-        end_row = pd.DataFrame(obj_f, index =[0] )
-        end_row.columns = lis_columns
+        df_header = df_header_footer[df_header_footer['COLUMN_TYPE'] == 'H']
+        df_footer = df_header_footer[df_header_footer['COLUMN_TYPE'] == 'F']
+
+        header_list = df_header['DERIVATION'].tolist() 
+        footer_list = df_footer['DERIVATION'].tolist() 
+
+        head_row = pd.DataFrame(header_list)
+        head_row=head_row.transpose()
+
+        end_row = pd.DataFrame(footer_list)
+        end_row=end_row.transpose()
+
+        df = pd.concat([head_row, df[:]]).reset_index(drop = True)
         df = df.append(end_row, ignore_index = True)
+
         
         file_name = delivery_df['OUTPUT_FILE_NAME_TEMPLATE']
         df_ftp(df,ftp_config,file_name)
@@ -174,7 +187,6 @@ def sp_executor(data):
         log_info = []
         log_info.append(df_task_builder["TASK_ID"])
         log_info.append(df_task_builder["EXTRACT_ID"])
-        log_info.append(row_count)
         log_info.append(strt)
         log_info.append(ent)
         log_info.append(exec_time)
@@ -193,7 +205,6 @@ def sp_executor(data):
         log_info = []
         log_info.append(df_task_builder["TASK_ID"])
         log_info.append(df_task_builder["EXTRACT_ID"])
-        log_info.append(row_count)
         log_info.append(strt)
         log_info.append(ent)
         log_info.append(exec_time)
@@ -203,7 +214,7 @@ def sp_executor(data):
         log_update_insert(log_info,config_data['conn_config'])
         config_data["EXTRACT_FILE_DELIVERY"]
         send_email(delivery_df["NOTIFICATION_CONTACT"],subject,full_body)
-
+ 
 
 if __name__ == "__main__":
     try:
@@ -214,14 +225,15 @@ if __name__ == "__main__":
         config_file_name = sys.argv[1]
         global config_data
         config_data = readConfig(config_file_name, 1)
-        
-        output_dir=config_data["output_dir"]+"\Log_" + datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')+ "\\"
-        os.mkdir(output_dir)
-        
 
         #Fetch The DB connection Details 
         conn_config = config_data['conn_config']
         conn = oracle_getconnection(conn_config)
+        
+        #log table details 
+        global log_table
+        log_table = config_data['LOG_TABLE']
+        
         global recipent_emails
         recipent_emails = ','.join((str(n) for n in config_data['EMAIL_RECIPENT']))
         
@@ -250,6 +262,9 @@ if __name__ == "__main__":
         ent = time.time()
         print(f"Multiprocessing Time: {ent-strt}") 
 
+        path_storge = config_data['LOCAL_PATH_STORAGE']
+        
+
         if conn:
             conn.close() 
     
@@ -257,8 +272,6 @@ if __name__ == "__main__":
     except Exception as e:
         subject = "Error in SP Execution Data Pipeline"
         full_body = "Error in Data Pipeline \n"+ e
-        with open(output_dir+"log.txt", 'a+') as f:     
-            f.write('%s\n' %e)
         send_email(recipent_emails,subject,full_body)
         print(e)
 

@@ -13,6 +13,12 @@
 		}	
 	},
 	"ftp_config":{
+		"csv_location":"/home/alice/csvfiles",
+		"pgp_config":{
+			"gnupghome":"/home/alice/.gnupg",
+			"recipients":["bob@acme.org","bob2@acme.org"],
+			"passphrase":"mypassphrase"
+		},
 		"location":"ftp.mysite.com",
 		"credentials":{
 			"user":"ftp_user",
@@ -22,6 +28,7 @@
 	"TASK_BUILD_TABLE": "public.EXTRACT_BUILD_TASKS",
 	"FILE_DELIVERY_TABLE": "public.EXTRACT_FILE_DELIVERY",
 	"LOG_TABLE": "public.EXTRACT_SP_EXECUTION_LOG",
+	"HEADER_FOOTER_TABLE": "public.extract_header_footer",
 	"HEADER_TEXT": "head",
 	"FOOTER_TEXT": "footer",
 	"EMAIL_RECIPENT":["email1","email2"],
