@@ -20,7 +20,8 @@ from sqlalchemy import types, create_engine
 #Oracle sql to df imports
 import oracledb
 
-
+#This function is used to establish a connection with the Oracle database 
+#Connection details has to be configured in the Config file
 def oracle_getconnection(conn_config):
     #tnsnames.ora        File  to fetch service name required for dsn creation
     conn_config["user_config"]["dsn"] = cx_Oracle.makedsn(**conn_config["dsn_config"])    #'Host Name', 'Port Number', service_name='Service Name'
@@ -35,6 +36,9 @@ def oracle_sql_to_df(sql,conn_config):
         df = pd.read_sql(sql=sql, con=conn)
         return df  
 
+#This function pushed the dataframe data to the FTP location
+#The gpg encryption is also performed in this function 
+#Connectivity details of GPG and FTP has to placed in the Config File
 def df_ftp(df,ftp_config,file_name):
     ftp = FTP(ftp_config["location"])
     ftp.login(**ftp_config["credentials"])
@@ -110,7 +114,7 @@ def log_update_insert(log_info,conn_config):
         cursor.execute(sql, log_info)
         return order_count.getvalue()
 
-        
+#Email is sent using this function        
 def send_email(emails,subject,body):
     alert_cmd ="""
         mail -s "{subject}" {emails} <<< "{body}"
@@ -118,43 +122,59 @@ def send_email(emails,subject,body):
     print("alert_cmd:"+str(alert_cmd))
     result=os.system(alert_cmd)
     
-    
+#This function execute the stored procedure for the defined arguments    
 def sp_executor(data):
- 
-    #execute the stored procedure for the defined arguments 
-    
-    strt = time.time() 
+rt = time.time() 
     df_task_builder = data[0]
     try:
         # create a connection to the Oracle Database
         conn_config = config_data['conn_config']
-
+        #Identify the file delivery table from config tabel
         file_delivery_table = config_data['FILE_DELIVERY_TABLE']
+        # Generate the SQL to extract data from data frame
         file_delivery_sql = "select * from " +file_delivery_table +" where extract_id in ("+str(row["EXTRACT_ID"])+");"
+        #Pass the SQL to the function and get the output of the table in the dataframe
         delivery_df = oracle_sql_to_df( file_delivery_sql,conn_config)
         
+        #From the Table get the arguments and store all the argumenets in a list which has to be used in the stored procedure execution
         sp_arguments = df_task_builder["arg_details"]
         sp_arguments = sp_arguments.split(',')
-
+        #Fetch the Stored Procedure name for execution 
         sp_name = df_task_builder["executable_cmd"]
         
         
         file_copy_name = []
         row = df_task_builder
-
+        
+        
+        #Establish the Oracle connection
         conn = oracle_getconnection(conn_config)
         cursor = conn.cursor()
+        #Call the Stored Procedure 
         cursor.callproc(sp_name, sp_arguments)
+        result = cursor.fetchone()[0].lower()
+        # Get the error keywords from the config file
+        error_list = config_data['error_keywords']
+        #Check if there is any error while executing the stored procedure
+        for er in error_list:
+            if result.find(er)!= -1:
+                print("Error in executing the Procedure , Error Message: "+result)
+                e = "Error in executing the Procedure , Error Message: "+result
+                raise Exception(e)
+
+        print ("Procedure Exeuction Successfully Completed")
         conn.commit()
         cursor.close()
         conn.close()
-
+        #Once the stored procedure is executed fetch the data from database in dataframe which is to be sent to FTP
         data_to_zip_sql = "select * from " +row["TARGET_TABLE"] + " " +row["GLOBAL_FILTER"]
         df = oracle_sql_to_df( data_to_zip_sql,conn_config)
         
+        #fetch the Header and Footer from the header Footer table
         header_sql = = "select * from " config_data['HEADER_FOOTER_TABLE'] 
         df_header_fotter = oracle_sql_to_df(header_sql,conn)
         
+        #Extract Id is the unique identifer for every execution
         ex_id = str(row["EXTRACT_ID"])
         df_header_footer = df_header_footer[df_header_footer['EXTRACT_ID'] == ex_id]
         df_header_footer = df_header_footer.sort_values(by = 'SEQ_NBR',ascending = True)
@@ -170,15 +190,17 @@ def sp_executor(data):
 
         end_row = pd.DataFrame(footer_list)
         end_row=end_row.transpose()
-
+        #Add Header to the top row of the dataframe and footer to the bottom of the dataframe
         df = pd.concat([head_row, df[:]]).reset_index(drop = True)
         df = df.append(end_row, ignore_index = True)
 
-        
+        #Fetch the output file name that has to be placed in the FTP
         file_name = delivery_df['OUTPUT_FILE_NAME_TEMPLATE']
+        #Call the FTP function to place the dataframe in FTP
         df_ftp(df,ftp_config,file_name)
         file_copy_name.append(file_name)
-
+        
+        #Log Entry in the DB table for sucessful execution
         ent = time.time()
         exec_time = ent-strt
         status = "PASS"
@@ -215,7 +237,7 @@ def sp_executor(data):
         config_data["EXTRACT_FILE_DELIVERY"]
         send_email(delivery_df["NOTIFICATION_CONTACT"],subject,full_body)
  
-
+#The main function is as below 
 if __name__ == "__main__":
     try:
         print("\nReading the input file ...")
@@ -255,7 +277,7 @@ if __name__ == "__main__":
         df_task_builder = df_task_builder[df_task_builder['is_active']== 'Y']
         #Execute stored procedure in a loop 
         strt = time.time() 
-         
+        #Execute the stored procedure in Multiprocessing  
         propool = multiprocessing.Pool(processes = config_data["cores"])
         calco = propool.starmap(sp_executor, zip(df_task_builder.to_dict('records')))
         propool.terminate()
